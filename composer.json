@@ -1,0 +1,37 @@
+{
+	"name": "webdesign29/inklura-mail",
+	"description": "Route WordPress email (wp_mail) through the bext managed email send service, with a mail log, settings page, test-email button, and multisite support. Fails open to native wp_mail.",
+	"type": "wordpress-plugin",
+	"license": "GPL-2.0-or-later",
+	"keywords": ["wordpress", "bext", "inklura", "email", "wp_mail", "smtp", "transactional"],
+	"homepage": "https://github.com/webdesign29/inklura-mail",
+	"authors": [
+		{
+			"name": "webdesign29",
+			"homepage": "https://inklura.fr"
+		}
+	],
+	"require": {
+		"php": ">=7.4"
+	},
+	"require-dev": {
+		"squizlabs/php_codesniffer": "^3.9",
+		"wp-coding-standards/wpcs": "^3.0",
+		"phpcompatibility/phpcompatibility-wp": "^2.1"
+	},
+	"autoload": {
+		"psr-4": {
+			"Inklura\\Mail\\": "src/"
+		}
+	},
+	"scripts": {
+		"lint": "find . -path ./vendor -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l",
+		"phpcs": "phpcs",
+		"phpcbf": "phpcbf"
+	},
+	"config": {
+		"allow-plugins": {
+			"dealerdirect/phpcodesniffer-composer-installer": true
+		}
+	}
+}

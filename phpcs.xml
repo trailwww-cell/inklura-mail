@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<ruleset name="inklura-mail">
+	<description>Coding standards for inklura-mail.</description>
+
+	<file>inklura-mail.php</file>
+	<file>uninstall.php</file>
+	<file>src</file>
+
+	<arg name="extensions" value="php"/>
+	<arg name="colors"/>
+	<arg value="sp"/>
+
+	<config name="testVersion" value="7.4-"/>
+	<config name="minimum_wp_version" value="5.8"/>
+
+	<rule ref="WordPress">
+		<!-- The plugin talks to bext over loopback; reading attachments is intentional. -->
+		<exclude name="WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents"/>
+	</rule>
+
+	<rule ref="PHPCompatibilityWP"/>
+
+	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+		<properties>
+			<property name="prefixes" type="array">
+				<element value="inklura"/>
+				<element value="Inklura\Mail"/>
+				<element value="INKLURA_MAIL"/>
+			</property>
+		</properties>
+	</rule>
+</ruleset>
