@@ -7,6 +7,13 @@
  * wp_mail runs as a fallback. Every path fails OPEN — if bext can't take the
  * work, nothing is lost.
  *
+ * On a *transient* bext failure (transport error, timeout, 5xx, 429) the message
+ * is also handed to the Retry module, which re-attempts it shortly after (via the
+ * bext queue when reachable, else a wp-cron single event) up to a max-attempts
+ * cap — while STILL falling open to native wp_mail right now, so the user is
+ * never left waiting on a retry. Non-transient failures (4xx, no SMTP config)
+ * only fall open; retrying them would just fail again.
+ *
  * Adapted from bext-wp's SDK bridge (send_mail / parse_headers /
  * build_attachments).
  *
@@ -67,9 +74,81 @@ class Mailer {
 		return $name;
 	}
 
+	// ---------------------------------------------------------------------
+	// Content-type detection
+	// ---------------------------------------------------------------------
+
+	/**
+	 * Resolve the effective content type for a message, honoring (in order):
+	 * an explicit Content-Type header, then the `wp_mail_content_type` filter
+	 * (what add-ons like the block editor use), then a text/plain default.
+	 *
+	 * Returns the lowercased MIME type only (no charset), e.g. 'text/html'.
+	 *
+	 * @param array<string,string> $headers Parsed (lowercase-keyed) headers.
+	 * @return string
+	 */
+	public function content_type( array $headers ): string {
+		$ct = '';
+		if ( ! empty( $headers['content-type'] ) ) {
+			$ct = (string) $headers['content-type'];
+		} else {
+			// Same hook wp_mail() itself consults; lets plugins force HTML globally.
+			$ct = (string) apply_filters( 'wp_mail_content_type', 'text/plain' );
+		}
+		// Strip any ";charset=..." / boundary suffix and normalise.
+		if ( false !== strpos( $ct, ';' ) ) {
+			$ct = substr( $ct, 0, strpos( $ct, ';' ) );
+		}
+		$ct = strtolower( trim( $ct ) );
+		return '' === $ct ? 'text/plain' : $ct;
+	}
+
+	/** Is the given content type an HTML body? */
+	public function is_html_type( string $content_type ): bool {
+		return false !== strpos( $content_type, 'text/html' );
+	}
+
+	/**
+	 * Derive a readable plain-text alternative from an HTML body. Public + pure so
+	 * it can be unit-tested. Strips scripts/styles, converts a few block-level
+	 * tags to newlines, removes the rest, and decodes entities.
+	 *
+	 * @param string $html
+	 * @return string
+	 */
+	public function html_to_text( string $html ): string {
+		if ( '' === trim( $html ) ) {
+			return '';
+		}
+		// Drop content of <script>/<style> wholesale.
+		$text = preg_replace( '#<(script|style)\b[^>]*>.*?</\1>#is', '', $html );
+		$text = null === $text ? $html : $text;
+
+		// Turn <br> and block-closers into newlines so structure survives.
+		$text = preg_replace( '#<br\s*/?>#i', "\n", $text );
+		$text = preg_replace( '#</(p|div|h[1-6]|li|tr|table|blockquote)\s*>#i', "\n", $text );
+		$text = preg_replace( '#<li[^>]*>#i', '- ', $text );
+
+		// Strip all remaining tags.
+		$text = wp_strip_all_tags( $text );
+
+		// Decode entities to their characters.
+		$text = html_entity_decode( $text, ENT_QUOTES, 'UTF-8' );
+
+		// Collapse excessive whitespace: trailing spaces per line, >2 blank lines.
+		$text = preg_replace( '/[ \t]+\n/', "\n", $text );
+		$text = preg_replace( "/\n{3,}/", "\n\n", $text );
+
+		return trim( $text );
+	}
+
 	/**
 	 * Build the email/send payload from wp_mail $atts. Exposed (public) so it can
 	 * be unit-tested directly. Returns null when there are no recipients.
+	 *
+	 * When the body is HTML we ALSO derive and attach a plain-text alternative
+	 * (multipart), so clients that can't render HTML still get readable content.
 	 *
 	 * @param array $atts to, subject, message, headers, attachments.
 	 * @return array<string,mixed>|null
@@ -84,9 +163,10 @@ class Mailer {
 			return null;
 		}
 
-		$headers = $this->parse_headers( isset( $atts['headers'] ) ? $atts['headers'] : array() );
-		$message = (string) ( isset( $atts['message'] ) ? $atts['message'] : '' );
-		$is_html = isset( $headers['content-type'] ) && false !== stripos( $headers['content-type'], 'text/html' );
+		$headers      = $this->parse_headers( isset( $atts['headers'] ) ? $atts['headers'] : array() );
+		$message      = (string) ( isset( $atts['message'] ) ? $atts['message'] : '' );
+		$content_type = $this->content_type( $headers );
+		$is_html      = $this->is_html_type( $content_type );
 
 		$payload = array(
 			'to'      => $to,
@@ -94,11 +174,32 @@ class Mailer {
 		);
 		if ( $is_html ) {
 			$payload['html'] = $message;
+			// Multipart: derive a plain-text alternative so non-HTML clients get a
+			// readable body. Allow opting out / overriding via filter.
+			$text = $this->html_to_text( $message );
+
+			/**
+			 * Filter the derived plain-text alternative for an HTML email.
+			 *
+			 * @param string $text    The auto-derived plain text.
+			 * @param string $message The original HTML body.
+			 */
+			$text = (string) apply_filters( 'inklura/inklura-mail/text_alternative', $text, $message );
+			if ( '' !== trim( $text ) ) {
+				$payload['text'] = $text;
+			}
 		} else {
 			$payload['text'] = $message;
 		}
+
+		// Reply-To: header wins; otherwise apply the configured default Reply-To.
 		if ( ! empty( $headers['reply-to'] ) ) {
 			$payload['reply_to'] = $headers['reply-to'];
+		} else {
+			$reply_to = trim( (string) $this->plugin->resolved( 'reply_to', '' ) );
+			if ( '' !== $reply_to ) {
+				$payload['reply_to'] = $reply_to;
+			}
 		}
 
 		// From: header on the message wins; otherwise apply the configured override.
@@ -145,7 +246,7 @@ class Mailer {
 			if ( $this->attachments_total_bytes( $atts_in ) > $max_bytes ) {
 				/** Fires when bext send is skipped and WP falls back. */
 				do_action( 'inklura/inklura-mail/fallback', 'attachments-too-large', $atts );
-				$this->log( $payload, 'wp', false, 'attachments-too-large' );
+				$this->log( $payload, 'wp', Log::STATUS_FALLBACK, 'attachments-too-large' );
 				return $short;
 			}
 			$attachments = $this->build_attachments( $atts_in );
@@ -157,20 +258,115 @@ class Mailer {
 			if ( is_array( $res ) && 200 === $res['code'] ) {
 				$decoded = json_decode( $res['body'], true );
 				if ( is_array( $decoded ) && ! empty( $decoded['ok'] ) ) {
-					$this->log( $payload, 'bext', true, '' );
+					$this->log( $payload, 'bext', Log::STATUS_OK, '' );
 					return true; // Delivered by bext.
 				}
 			}
+
 			// bext couldn't take it (no SMTP config, error, unreachable). Surface
 			// the reason and fall back so nothing is silently dropped.
 			$reason = $this->describe_failure( $res );
 			do_action( 'inklura/inklura-mail/fallback', $res, $payload );
-			$this->log( $payload, 'wp', false, $reason );
+
+			// On a TRANSIENT failure, also schedule a background bext retry (the
+			// fall-open below still delivers the message right now). Transient =
+			// worth trying again later; permanent = don't bother.
+			$scheduled = false;
+			if ( $this->is_transient_failure( $res ) ) {
+				$scheduled = $this->schedule_retry( $payload, 1, $reason );
+			}
+
+			$note = $scheduled ? ( $reason . ' (retry scheduled)' ) : $reason;
+			$this->log( $payload, 'wp', Log::STATUS_FALLBACK, $note );
 		} catch ( \Throwable $e ) {
 			do_action( 'inklura/inklura-mail/fallback', $e, $atts );
-			$this->log_raw( $atts, 'wp', false, 'exception: ' . $e->getMessage() );
+			$this->log_raw( $atts, 'wp', Log::STATUS_FAIL, 'exception: ' . $e->getMessage() );
 		}
 		return $short; // null → WordPress sends it the normal way.
+	}
+
+	// ---------------------------------------------------------------------
+	// Retry orchestration
+	// ---------------------------------------------------------------------
+
+	/**
+	 * Decide whether a failure is worth retrying. Transient: transport/timeout
+	 * errors (WP_Error), HTTP 0 (unreachable), 408, 425, 429, and any 5xx.
+	 * Permanent: other 4xx and a 200-with-ok:false (a real bext rejection, e.g.
+	 * no SMTP configured). Pure; unit-tested.
+	 *
+	 * @param array|\WP_Error|mixed $res sdk_request result.
+	 * @return bool
+	 */
+	public function is_transient_failure( $res ): bool {
+		if ( is_wp_error( $res ) ) {
+			return true; // Couldn't even reach bext.
+		}
+		if ( ! is_array( $res ) ) {
+			return false;
+		}
+		$code = isset( $res['code'] ) ? (int) $res['code'] : 0;
+		if ( 0 === $code ) {
+			return true; // No/garbled response.
+		}
+		if ( in_array( $code, array( 408, 425, 429 ), true ) ) {
+			return true;
+		}
+		if ( $code >= 500 && $code <= 599 ) {
+			return true;
+		}
+		return false; // 200/ok:false and other 4xx are permanent.
+	}
+
+	/**
+	 * Hand a failed payload to the Retry module for a later re-attempt. Returns
+	 * true when a retry was actually scheduled.
+	 *
+	 * @param array<string,mixed> $payload The email/send payload.
+	 * @param int                 $attempt The attempt number that just failed (1-based).
+	 * @param string              $reason  Failure reason (for the log).
+	 * @return bool
+	 */
+	private function schedule_retry( array $payload, int $attempt, string $reason ): bool {
+		$retry = $this->plugin->module( 'retry' );
+		if ( ! ( $retry instanceof Retry ) ) {
+			return false;
+		}
+		return $retry->schedule( $payload, $attempt, $reason );
+	}
+
+	/**
+	 * Send a payload to bext directly (used by the Retry module on a re-attempt).
+	 * Returns ['ok'=>bool, 'transient'=>bool, 'reason'=>string]. Never throws.
+	 *
+	 * @param array<string,mixed> $payload
+	 * @return array{ok:bool,transient:bool,reason:string}
+	 */
+	public function attempt_send( array $payload ): array {
+		try {
+			$res = $this->sdk_request( '/__bext/sdk/email/send', $payload );
+			if ( is_array( $res ) && 200 === $res['code'] ) {
+				$decoded = json_decode( $res['body'], true );
+				if ( is_array( $decoded ) && ! empty( $decoded['ok'] ) ) {
+					return array(
+						'ok'        => true,
+						'transient' => false,
+						'reason'    => '',
+					);
+				}
+			}
+			return array(
+				'ok'        => false,
+				'transient' => $this->is_transient_failure( $res ),
+				'reason'    => $this->describe_failure( $res ),
+			);
+		} catch ( \Throwable $e ) {
+			return array(
+				'ok'        => false,
+				'transient' => true,
+				'reason'    => 'exception: ' . $e->getMessage(),
+			);
+		}
 	}
 
 	// ---------------------------------------------------------------------
@@ -185,7 +381,7 @@ class Mailer {
 	 * @param array  $payload JSON-encodable body.
 	 * @return array|\WP_Error
 	 */
-	private function sdk_request( string $path, array $payload ) {
+	public function sdk_request( string $path, array $payload ) {
 		$headers = array(
 			'Content-Type'  => 'application/json',
 			'X-Bext-App-Id' => $this->plugin->app_id(),
@@ -356,10 +552,10 @@ class Mailer {
 	 *
 	 * @param array  $payload The email/send payload (has to/subject).
 	 * @param string $via     'bext' | 'wp'.
-	 * @param bool   $ok      Whether the send succeeded.
+	 * @param string $status  One of Log::STATUS_* (ok|fail|fallback).
 	 * @param string $note    Optional failure reason / note.
 	 */
-	private function log( array $payload, string $via, bool $ok, string $note ): void {
+	private function log( array $payload, string $via, string $status, string $note ): void {
 		$log = $this->log_module();
 		if ( null === $log || ! $this->plugin->logging_enabled() ) {
 			return;
@@ -370,7 +566,7 @@ class Mailer {
 				'to'      => implode( ', ', array_map( 'strval', $to ) ),
 				'subject' => (string) ( isset( $payload['subject'] ) ? $payload['subject'] : '' ),
 				'via'     => $via,
-				'ok'      => $ok,
+				'status'  => $status,
 				'note'    => $note,
 			)
 		);
@@ -382,10 +578,10 @@ class Mailer {
 	 *
 	 * @param array  $atts
 	 * @param string $via
-	 * @param bool   $ok
+	 * @param string $status One of Log::STATUS_*.
 	 * @param string $note
 	 */
-	private function log_raw( array $atts, string $via, bool $ok, string $note ): void {
+	private function log_raw( array $atts, string $via, string $status, string $note ): void {
 		$log = $this->log_module();
 		if ( null === $log || ! $this->plugin->logging_enabled() ) {
 			return;
@@ -399,7 +595,7 @@ class Mailer {
 				'to'      => (string) $to,
 				'subject' => (string) ( isset( $atts['subject'] ) ? $atts['subject'] : '' ),
 				'via'     => $via,
-				'ok'      => $ok,
+				'status'  => $status,
 				'note'    => $note,
 			)
 		);

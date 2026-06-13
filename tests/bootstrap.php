@@ -15,6 +15,7 @@
  */
 
 defined( 'ABSPATH' ) || define( 'ABSPATH', __DIR__ . '/' );
+defined( 'DAY_IN_SECONDS' ) || define( 'DAY_IN_SECONDS', 86400 );
 
 $GLOBALS['_im_opts']      = array();
 $GLOBALS['_im_netopts']   = array();
@@ -134,5 +135,35 @@ if ( ! function_exists( 'get_option' ) ) {
 	}
 	function wp_json_encode( $v ) {
 		return json_encode( $v );
+	}
+
+	// --- misc helpers used by the Mailer / Log / Retry ---
+	function wp_strip_all_tags( $s, $remove_breaks = false ) {
+		$s = preg_replace( '@<(script|style)[^>]*?>.*?</\\1>@si', '', (string) $s );
+		$s = strip_tags( $s );
+		if ( $remove_breaks ) {
+			$s = preg_replace( '/[\r\n\t ]+/', ' ', $s );
+		}
+		return trim( $s );
+	}
+	function is_wp_error( $thing ) {
+		return ( $thing instanceof WP_Error );
+	}
+	function wp_rand( $min = 0, $max = 0 ) {
+		return random_int( (int) $min, (int) $max );
+	}
+}
+
+if ( ! class_exists( 'WP_Error' ) ) {
+	/** Minimal WP_Error stub: just enough for is_wp_error() + message. */
+	class WP_Error {
+		/** @var string */
+		private $message;
+		public function __construct( $code = '', $message = '' ) {
+			$this->message = (string) $message;
+		}
+		public function get_error_message() {
+			return $this->message;
+		}
 	}
 }

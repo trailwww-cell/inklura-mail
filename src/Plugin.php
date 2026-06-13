@@ -21,7 +21,8 @@ final class Plugin {
 
 	const SETTINGS_OPTION = 'inklura_mail_settings';
 	const NETWORK_OPTION  = 'inklura_mail_network_settings';
-	const LOG_OPTION      = 'inklura_mail_log';
+	/** Legacy (v0.1.0) option-backed log; migrated into the custom table now. */
+	const LOG_OPTION = 'inklura_mail_log';
 
 	/** @var Plugin|null */
 	private static $instance = null;
@@ -46,6 +47,67 @@ final class Plugin {
 	}
 
 	private function __construct() {}
+
+	// ---------------------------------------------------------------------
+	// Activation / new-site hooks (static; called before boot)
+	// ---------------------------------------------------------------------
+
+	/**
+	 * Plugin activation: create the mail-log table for the current blog, or for
+	 * every blog when network-activated on multisite.
+	 *
+	 * @param bool $network_wide True when network-activated.
+	 */
+	public static function on_activate( $network_wide = false ): void {
+		$plugin = self::instance();
+		if ( is_multisite() && $network_wide ) {
+			$site_ids = get_sites(
+				array(
+					'fields' => 'ids',
+					'number' => 0,
+				)
+			);
+			foreach ( $site_ids as $site_id ) {
+				switch_to_blog( (int) $site_id );
+				$plugin->flush_settings_cache();
+				$plugin->install_log_table();
+				restore_current_blog();
+			}
+			$plugin->flush_settings_cache();
+			return;
+		}
+		$plugin->install_log_table();
+	}
+
+	/**
+	 * When a new site is created on a network, provision its log table.
+	 *
+	 * @param mixed $new_site WP_Site (5.1+) or site id.
+	 */
+	public static function on_new_site( $new_site ): void {
+		if ( ! is_multisite() ) {
+			return;
+		}
+		$site_id = is_object( $new_site ) && isset( $new_site->blog_id ) ? (int) $new_site->blog_id : (int) $new_site;
+		if ( $site_id <= 0 ) {
+			return;
+		}
+		$plugin = self::instance();
+		switch_to_blog( $site_id );
+		$plugin->flush_settings_cache();
+		$plugin->install_log_table();
+		restore_current_blog();
+		$plugin->flush_settings_cache();
+	}
+
+	/** Create (or upgrade) the current blog's log table via the Log module. */
+	public function install_log_table(): void {
+		if ( ! class_exists( Log::class ) ) {
+			return;
+		}
+		$log = new Log( $this );
+		$log->maybe_install();
+	}
 
 	/**
 	 * Module instance accessor.
@@ -86,9 +148,21 @@ final class Plugin {
 
 		// The Mailer is always booted; it self-gates on the enabled() setting and
 		// only registers its pre_wp_mail hook when routing is on. The Log is needed
-		// by the Mailer (to record sends) and by the admin UI.
+		// by the Mailer (to record sends) and by the admin UI; the Retry module is
+		// always booted so its wp-cron hook + REST callback fire on the front-end
+		// (cron/REST requests are not admin requests).
 		$this->boot_module( 'log', Log::class );
+		$this->boot_module( 'retry', Retry::class );
 		$this->boot_module( 'mailer', Mailer::class );
+
+		// Ensure the log table exists / is migrated. Cheap (version-gated) and only
+		// where it matters: admin, CLI, cron — not the anonymous front-end hot path.
+		if ( $want_admin_ui || ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() ) ) {
+			$log = $this->module( 'log' );
+			if ( $log instanceof Log ) {
+				$log->maybe_install();
+			}
+		}
 
 		if ( $want_admin_ui ) {
 			$this->boot_module( 'settings', Settings::class );

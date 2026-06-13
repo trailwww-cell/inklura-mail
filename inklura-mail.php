@@ -3,7 +3,7 @@
  * Plugin Name:       Inklura Mail
  * Plugin URI:        https://github.com/webdesign29/inklura-mail
  * Description:        Route WordPress transactional email (wp_mail) through the bext managed email send service, with a mail log, a settings page, a "Send test email" button, and multisite support. Fails open to native wp_mail.
- * Version:           0.1.0
+ * Version:           0.2.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            webdesign29
@@ -25,7 +25,7 @@ if ( defined( 'INKLURA_MAIL_VERSION' ) ) {
 	return;
 }
 
-define( 'INKLURA_MAIL_VERSION', '0.1.0' );
+define( 'INKLURA_MAIL_VERSION', '0.2.0' );
 define( 'INKLURA_MAIL_FILE', __FILE__ );
 define( 'INKLURA_MAIL_DIR', __DIR__ );
 // Must-use installs can't self-update through wp-admin; the Updater only
@@ -57,6 +57,17 @@ spl_autoload_register(
 		}
 	}
 );
+
+// Activation: create the per-blog mail-log table (network-wide on multisite).
+// Registered only for normal-plugin installs (must-use plugins don't activate).
+if ( function_exists( 'register_activation_hook' ) && ! INKLURA_MAIL_IS_MU ) {
+	register_activation_hook( __FILE__, '\Inklura\Mail\Plugin::on_activate' );
+}
+
+// New multisite blog → create its log table so the first send doesn't error.
+if ( function_exists( 'add_action' ) ) {
+	add_action( 'wp_initialize_site', '\Inklura\Mail\Plugin::on_new_site', 20 );
+}
 
 // Boot once WordPress core helpers are available.
 \Inklura\Mail\Plugin::instance()->boot();

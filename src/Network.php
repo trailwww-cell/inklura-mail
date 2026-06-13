@@ -57,6 +57,7 @@ class Network {
 		$log_on     = ! array_key_exists( 'log_enabled', $n ) ? true : ! empty( $n['log_enabled'] );
 		$from_name  = isset( $n['from_name'] ) ? (string) $n['from_name'] : '';
 		$from_email = isset( $n['from_email'] ) ? (string) $n['from_email'] : '';
+		$reply_to   = isset( $n['reply_to'] ) ? (string) $n['reply_to'] : '';
 		?>
 		<div class="wrap">
 			<h1><?php esc_html_e( 'Inklura Mail — Network Defaults', 'inklura-mail' ); ?></h1>
@@ -92,6 +93,10 @@ class Network {
 						<td><input type="email" class="regular-text" name="from_email" value="<?php echo esc_attr( $from_email ); ?>" /></td>
 					</tr>
 					<tr>
+						<th scope="row"><?php esc_html_e( 'Default Reply-To', 'inklura-mail' ); ?></th>
+						<td><input type="email" class="regular-text" name="reply_to" value="<?php echo esc_attr( $reply_to ); ?>" /></td>
+					</tr>
+					<tr>
 						<th scope="row"><?php esc_html_e( 'Capture mail log', 'inklura-mail' ); ?></th>
 						<td><label><input type="checkbox" name="log_enabled" value="1" <?php checked( $log_on ); ?> /> <?php esc_html_e( 'Record recent sends by default', 'inklura-mail' ); ?></label></td>
 					</tr>
@@ -114,12 +119,19 @@ class Network {
 			$from_email = '';
 		}
 
+		$reply_to = isset( $_POST['reply_to'] ) ? sanitize_text_field( wp_unslash( $_POST['reply_to'] ) ) : '';
+		$reply_to = trim( $reply_to );
+		if ( '' !== $reply_to && ! is_email( $reply_to ) ) {
+			$reply_to = '';
+		}
+
 		$out = array(
 			'_enforce'    => empty( $_POST['_enforce'] ) ? 0 : 1,
 			'enabled'     => empty( $_POST['enabled'] ) ? 0 : 1,
 			'log_enabled' => empty( $_POST['log_enabled'] ) ? 0 : 1,
 			'from_name'   => isset( $_POST['from_name'] ) ? sanitize_text_field( wp_unslash( $_POST['from_name'] ) ) : '',
 			'from_email'  => '' === $from_email ? '' : sanitize_email( $from_email ),
+			'reply_to'    => '' === $reply_to ? '' : sanitize_email( $reply_to ),
 		);
 		update_site_option( Plugin::NETWORK_OPTION, $out );
 		$this->plugin->flush_settings_cache();

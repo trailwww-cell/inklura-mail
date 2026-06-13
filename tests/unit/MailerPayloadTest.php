@@ -72,8 +72,20 @@ $p = $mailer->build_payload(
 		'headers' => 'Content-Type: text/html',
 	)
 );
-$check( isset( $p['html'] ) && ! isset( $p['text'] ), 'text/html content-type -> html body' );
+$check( isset( $p['html'] ), 'text/html content-type -> html body' );
 $check( $p['html'] === '<b>x</b>', 'html body content mapped' );
+// Multipart: an HTML body ALSO carries a derived plain-text alternative.
+$check( isset( $p['text'] ) && $p['text'] === 'x', 'html body -> derived text alternative (multipart)' );
+
+// Plain-text body has NO html key and the text is the message verbatim.
+$p = $mailer->build_payload(
+	array(
+		'to'      => 'a@x.co',
+		'message' => 'just text',
+	)
+);
+$check( isset( $p['text'] ) && ! isset( $p['html'] ), 'plain message -> text only, no html' );
+$check( $p['text'] === 'just text', 'plain text body verbatim' );
 
 // --- build_payload: reply_to, from, cc, bcc from headers ---
 $p = $mailer->build_payload(
